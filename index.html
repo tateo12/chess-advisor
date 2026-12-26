@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Scoresheet — over-the-board chess advisor</title>
 <meta name="description" content="Play out a real game on a real board. Move the pieces here as they happen, and the engine tells you what to play next." />
+<meta name="theme-color" content="#16241F" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2316241F'/%3E%3Crect width='8' height='8' fill='%23E8DCC1'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23D4A537'/%3E%3C/svg%3E" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Zilla+Slab:wght@400;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet" />
@@ -183,6 +185,8 @@ button.btn {
 }
 button.btn:hover { background: var(--felt-edge); }
 button.btn:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; }
+button.btn:disabled { opacity: .45; cursor: default; }
+button.btn:disabled:hover { background: transparent; }
 button.btn.danger:hover { background: var(--rust); border-color: var(--rust); color: #fff; }
 .depth { display: flex; align-items: center; gap: 9px; font-family: var(--mono); font-size: 11px; color: #8FA396; margin-top: 13px; }
 .depth input { flex: 1; accent-color: var(--brass); }
@@ -219,8 +223,10 @@ footer a { color: var(--brass-dim); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .drop { border: 1px dashed var(--brass-dim); border-radius: 6px; padding: 14px; text-align: center;
   font-family: var(--mono); font-size: 11px; color: var(--brass-dim); letter-spacing: .08em; cursor: pointer; }
-.drop:hover, .drop.over { border-color: var(--brass); color: var(--brass); }
-.drop input { display: none; }
+.drop { display: block; position: relative; }
+.drop:hover, .drop.over, .drop:focus-within { border-color: var(--brass); color: var(--brass); }
+/* Hidden from sight but not from the keyboard: display:none would make the picker unreachable by Tab. */
+.drop input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; clip: rect(0 0 0 0); }
 .shot-row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
 .shot-status { font-family: var(--mono); font-size: 11px; color: var(--brass-dim); margin-left: auto; }
 .shot-status.bad { color: var(--rust); }
@@ -242,7 +248,7 @@ footer a { color: var(--brass-dim); }
     <div class="board-stage">
       <div class="board-frame">
         <div class="board-inner">
-        <div class="board" id="board" role="grid" aria-label="Chess board"></div>
+        <div class="board" id="board" role="group" aria-label="Chess board"></div>
         <svg id="arrows" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
           <defs>
             <marker id="head" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
@@ -260,7 +266,7 @@ footer a { color: var(--brass-dim); }
         <h2>Position</h2>
         <div class="turn">
           <span class="disc w" id="turn-disc"></span>
-          <strong id="turn-label">White to move</strong>
+          <strong id="turn-label" aria-live="polite">White to move</strong>
         </div>
         <div class="bar"><i id="bar-fill" style="width:50%"></i></div>
         <div class="bar-legend"><span id="bar-left">White 50%</span><span id="bar-right">Black 50%</span></div>
@@ -268,7 +274,7 @@ footer a { color: var(--brass-dim); }
 
       <section class="card rec">
         <h2>Engine says</h2>
-        <div id="rec-body"><span class="thinking">reading the position</span></div>
+        <div id="rec-body" aria-live="polite"><span class="thinking">reading the position</span></div>
       </section>
 
       <section class="card sheet-card">
@@ -309,6 +315,7 @@ footer a { color: var(--brass-dim); }
             <option value="w">White to move</option>
             <option value="b">Black to move</option>
           </select>
+          <label for="shot-view" class="visually-hidden">Board orientation</label>
           <select id="shot-view">
             <option value="w">Seen from White's side</option>
             <option value="b">Seen from Black's side</option>
@@ -354,6 +361,7 @@ footer a { color: var(--brass-dim); }
 import { Chess, validateFen } from './vendor/chess.js';
 
 const GLYPH = { p:'♟', n:'♞', b:'♝', r:'♜', q:'♛', k:'♚' };
+const NAME = { p:'pawn', n:'knight', b:'bishop', r:'rook', q:'queen', k:'king' };
 const FILES = ['a','b','c','d','e','f','g','h'];
 const STORE = 'scoresheet.game.v1';
 
@@ -366,6 +374,11 @@ let reqToken = 0;
 let setupFen = null;          // non-null when the game began from an imported position
 let replayGen = 0;
 let replaying = false;
+let shotPending = null;       // a screenshot read that is on the board but not yet confirmed
+let arrowNow = { from: null, to: null };
+
+/** No moves may be entered while a replay runs or an unconfirmed read is on the board. */
+const boardLocked = () => replaying || !!shotPending;
 
 const $ = (id) => document.getElementById(id);
 const boardEl = $('board');
@@ -378,20 +391,29 @@ function save() {
     }));
   } catch { /* private mode — game just won't survive a reload */ }
 }
+/**
+ * Rebuild the game from its origin and the moves played since. A position read
+ * from a screenshot has no history to replay, so the board it started from has to
+ * go down first. Stops at the first move that no longer applies, so a damaged
+ * save restores as far as it can instead of not at all.
+ */
+function loadGame(setup, moves) {
+  chess.reset();
+  setupFen = null; lastMove = null; selected = null; legalTargets = [];
+  if (setup) {
+    try { chess.load(setup); setupFen = setup; } catch { chess.reset(); return; }
+  }
+  for (const san of moves ?? []) {
+    try { lastMove = chess.move(san); } catch { break; }
+  }
+}
 function restore() {
   let data;
   try { data = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch { return; }
-  if (!data) return;
+  if (!data || typeof data !== 'object') return;
   flipped = !!data.flipped;
-  if (data.depth) { $('depth').value = data.depth; $('depth-out').value = data.depth; }
-  // A position read from a screenshot has no history to replay, so the board it
-  // started from has to be restored before the moves played since.
-  if (data.setup) {
-    try { chess.load(data.setup); setupFen = data.setup; } catch { return; }
-  }
-  for (const san of data.moves ?? []) {
-    try { lastMove = chess.move(san); } catch { break; }
-  }
+  if (data.depth) { $('depth').value = data.depth; $('depth-out').value = $('depth').value; }
+  loadGame(typeof data.setup === 'string' ? data.setup : null, Array.isArray(data.moves) ? data.moves : []);
 }
 
 /* ---------------- board rendering ---------------- */
@@ -417,6 +439,8 @@ function render() {
   for (const row of chess.board()) for (const sq of row) if (sq) board[sq.square] = sq;
   const checkSq = kingSquareInCheck();
   const over = chess.isGameOver();
+  // Rebuilding the squares drops keyboard focus on the floor; remember where it was.
+  const focused = boardEl.contains(document.activeElement) ? document.activeElement.dataset.square : null;
 
   boardEl.innerHTML = '';
   for (const square of orderedSquares()) {
@@ -429,7 +453,7 @@ function render() {
     cell.type = 'button';
     cell.className = `sq ${dark ? 'dark' : 'light'}`;
     cell.dataset.square = square;
-    cell.setAttribute('aria-label', square + (piece ? ` ${piece.color === 'w' ? 'white' : 'black'} ${piece.type}` : ' empty'));
+    cell.setAttribute('aria-label', square + (piece ? ` ${piece.color === 'w' ? 'white' : 'black'} ${NAME[piece.type]}` : ' empty'));
 
     if (square === selected) cell.classList.add('sel');
     if (legalTargets.includes(square)) {
@@ -457,6 +481,7 @@ function render() {
 
     boardEl.appendChild(cell);
   }
+  if (focused) boardEl.querySelector(`[data-square="${focused}"]`)?.focus({ preventScroll: true });
   renderStatus();
   renderSheet();
 }
@@ -469,6 +494,7 @@ function squareCentre(square) {
 
 function drawArrow(from, to) {
   const line = $('rec-arrow');
+  arrowNow = { from, to };
   if (!from || !to) { line.setAttribute('opacity', '0'); return; }
   const a = squareCentre(from), b = squareCentre(to);
   // Stop short of the centre so the arrowhead sits on the square, not over the piece.
@@ -525,7 +551,8 @@ function askPromotion(from, to) {
 
 boardEl.addEventListener('click', (e) => {
   const cell = e.target.closest('.sq');
-  if (!cell || chess.isGameOver()) return;
+  // pointer-events:none stops the mouse but not Enter on a focused square.
+  if (!cell || boardLocked() || chess.isGameOver()) return;
   const square = cell.dataset.square;
   const piece = chess.get(square);
 
@@ -544,8 +571,9 @@ boardEl.addEventListener('click', (e) => {
 /* Drag as an alternative to tap-tap. Pointer events cover mouse and touch. */
 let dragFrom = null;
 boardEl.addEventListener('pointerdown', (e) => {
+  dragFrom = null;
   const cell = e.target.closest('.sq');
-  if (!cell || chess.isGameOver()) return;
+  if (!cell || boardLocked() || chess.isGameOver()) return;
   const piece = chess.get(cell.dataset.square);
   if (piece && piece.color === chess.turn()) dragFrom = cell.dataset.square;
 });
@@ -560,6 +588,10 @@ boardEl.addEventListener('pointerup', (e) => {
   if (needsPromotion(from, to)) askPromotion(from, to);
   else commit(from, to);
 });
+
+// A release off the board never reaches the board's pointerup, and the drag it left
+// armed turned the next tap into a move. These run after the board's own handler.
+for (const t of ['pointerup', 'pointercancel']) window.addEventListener(t, () => { dragFrom = null; });
 
 /** Slide the moved piece from where it came from. Runs after render(). */
 function animateMove(move) {
@@ -584,13 +616,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Pull a move list out of whatever was pasted. Handles a full PGN with headers,
  * and also a bare "1. e4 e5 2. Nf3" line, which loadPgn rejects.
- * Returns { moves, rejected } so we can tell the user where it stopped.
+ * Returns { moves, rejected, setup } so we can tell the user where it stopped.
+ * `setup` is the FEN a PGN starts from when it does not start from move one.
  */
 function parseMoves(text) {
   const probe = new Chess();
   try {
     probe.loadPgn(text);
-    if (probe.history().length) return { moves: probe.history(), rejected: null };
+    if (probe.history().length) {
+      return { moves: probe.history(), rejected: null, setup: probe.getHeaders().FEN ?? null };
+    }
   } catch { /* fall through to the loose parser */ }
 
   const cleaned = text
@@ -599,29 +634,33 @@ function parseMoves(text) {
     .replace(/\([^)]*\)/g, ' ')                // (variations)
     .replace(/\$\d+/g, ' ')                    // $12 NAGs
     .replace(/\b\d+\.(\.\.)?/g, ' ')           // 1.  12...
-    .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
+    .replace(/(^|\s)(1-0|0-1|1\/2-1\/2|\*)(?=\s|$)/g, ' ');   // no \b: "*" has no word boundary
 
   const board = new Chess();
   const moves = [];
   for (const token of cleaned.split(/\s+/).filter(Boolean)) {
     try { moves.push(board.move(token).san); }
-    catch { return { moves, rejected: token }; }
+    catch { return { moves, rejected: token, setup: null }; }
   }
-  return { moves, rejected: null };
+  return { moves, rejected: null, setup: null };
 }
+
+function syncLock() { boardEl.style.pointerEvents = boardLocked() ? 'none' : ''; }
 
 function setReplayUI(active) {
   replaying = active;
   $('btn-stop').hidden = !active;
   $('btn-replay').disabled = active;
-  boardEl.style.pointerEvents = active ? 'none' : '';
+  syncLock();
 }
 
-async function replay(moves) {
+async function replay(moves, setup) {
   const gen = ++replayGen;
   setReplayUI(true);
-  chess.reset();
-  lastMove = null; selected = null; legalTargets = [];
+  // The replayed game is a new game: it must not inherit the origin of an imported
+  // position, or the save pairs that origin with moves that never started from it.
+  loadGame(setup, []);
+  reqToken++;                              // a search still running must not answer over the replay
   drawArrow(null, null);
   render();
   $('rec-body').innerHTML = '<span class="thinking">replaying</span>';
@@ -659,21 +698,34 @@ function renderStatus() {
 
 function renderSheet() {
   const hist = chess.history();
+  const over = chess.isGameOver();
   const body = $('sheet-body');
   body.innerHTML = '';
   $('sheet-empty').style.display = hist.length ? 'none' : '';
-  for (let i = 0; i < hist.length; i += 2) {
+
+  // An imported position can begin with Black to move, and from any move number.
+  const [, firstMover, , , , fullmove] = (setupFen ?? '').split(' ');
+  const blackFirst = firstMover === 'b';
+  const firstNo = Number(fullmove) || 1;
+  const plies = blackFirst ? [null, ...hist] : hist;
+
+  const row = (no, white, black) => {
     const tr = document.createElement('tr');
-    const white = hist[i], black = hist[i + 1];
-    tr.innerHTML = `<td class="no">${i / 2 + 1}</td><td>${white ?? ''}</td>` +
-      (black ? `<td>${black}</td>` : `<td class="pending"></td>`);
+    for (const [text, cls] of [[no, 'no'], white, black]) {
+      const td = document.createElement('td');
+      if (cls) td.className = cls;
+      td.textContent = text;
+      tr.appendChild(td);
+    }
     body.appendChild(tr);
+  };
+  const pending = over ? ['', ''] : ['', 'pending'];
+  for (let i = 0; i < plies.length; i += 2) {
+    const white = plies[i], black = plies[i + 1];
+    row(firstNo + i / 2, [white ?? (i === 0 && blackFirst ? '…' : ''), ''], black ? [black, ''] : pending);
   }
-  if (hist.length % 2 === 0 && !chess.isGameOver()) {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `<td class="no">${hist.length / 2 + 1}</td><td class="pending"></td><td></td>`;
-    body.appendChild(tr);
-  }
+  if (plies.length % 2 === 0 && !over) row(firstNo + plies.length / 2, pending, ['', '']);
+
   $('sheet-meta').textContent = hist.length ? `${hist.length} ${hist.length === 1 ? 'move' : 'moves'}` : '—';
   const scroll = document.querySelector('.sheet-scroll');
   scroll.scrollTop = scroll.scrollHeight;
@@ -1469,29 +1521,46 @@ function inferCastling(placement) {
  * once and reuse it for every position instead of paying that per move.
  */
 let enginePromise = null;
+let engineWorker = null;
 let engineReady = false;
+let engineIdle = Promise.resolve();   // settles when no search is running
+let searchSeq = 0;
+
+/** Throw a dead worker away so the next request boots a fresh one instead of
+ *  being handed the same failure for the rest of the session. */
+function dropEngine(w) {
+  if (w !== engineWorker) return;        // already replaced; leave the new one alone
+  try { w.terminate(); } catch { /* already gone */ }
+  engineWorker = null; enginePromise = null; engineReady = false;
+  engineIdle = Promise.resolve();
+}
+
 function engine() {
   if (enginePromise) return enginePromise;
   enginePromise = new Promise((resolve, reject) => {
     let w;
-    try { w = new Worker('vendor/stockfish-18-lite-single.js'); } catch (e) { reject(e); return; }
+    try { w = new Worker('vendor/stockfish-18-lite-single.js'); } catch (e) { enginePromise = null; reject(e); return; }
+    engineWorker = w;
     // The glue sets its own onmessage before the wasm finishes compiling, so a
     // single early 'uci' can land in the void. Re-ask until it answers.
     const poke = setInterval(() => w.postMessage('uci'), 400);
-    const giveUp = setTimeout(() => {
-      clearInterval(poke);
+    const fail = (msg) => {
+      clearInterval(poke); clearTimeout(giveUp);
       w.removeEventListener('message', onBoot);
-      reject(new Error('the engine did not start'));
-    }, 60000);
+      dropEngine(w);
+      reject(new Error(msg));
+    };
+    const giveUp = setTimeout(() => fail('the engine did not start'), 60000);
     const onBoot = (ev) => {
       if (String(ev.data).trim() !== 'uciok') return;
       clearInterval(poke); clearTimeout(giveUp);
       w.removeEventListener('message', onBoot);
       engineReady = true;
+      w.onerror = () => dropEngine(w);   // a crash mid-game: the pending search times out, the next one reboots
       resolve(w);
     };
     w.addEventListener('message', onBoot);
-    w.onerror = () => { clearInterval(poke); clearTimeout(giveUp); reject(new Error('the engine failed to load')); };
+    w.onerror = () => fail('the engine failed to load');
     w.postMessage('uci');
   });
   return enginePromise;
@@ -1559,32 +1628,51 @@ function winChanceFor(cpWhite, mateWhite) {
   return Math.max(0, Math.min(100, pct));
 }
 
-/** Candidate moves, best first. Local Stockfish over UCI -- no network, no queue. */
+/**
+ * Candidate moves, best first. Local Stockfish over UCI -- no network, no queue.
+ *
+ * Searches run strictly one at a time. `stop` makes whatever is running hand in
+ * its `bestmove`, and only after that does the next `go` leave. Sending the new
+ * `go` straight behind the `stop` let the OLD search's `bestmove` end the NEW
+ * request before it had a single line -- which is how moving while the engine was
+ * still thinking came back as "no lines came back".
+ */
 async function candidates(fen, depth, mover, top = 3) {
   const w = await engine();
+  const seq = ++searchSeq;
+  w.postMessage('stop');                    // ignored when nothing is running
+  const before = engineIdle;
+  let release;
+  engineIdle = new Promise((r) => { release = r; });
+  await before;
+  if (seq !== searchSeq || w !== engineWorker) { release(); throw new Error('superseded'); }
+
   return new Promise((resolve, reject) => {
-    const byRank = new Map();               // multipv rank -> best frame seen at `deepest`
-    let deepest = 0;
+    // Latest frame per MultiPV rank. Rank 1 is already the mover's best line, so
+    // rank order IS strength order: no eval sort, and no perspective bug to get wrong.
+    const byRank = new Map();
+    let hard = null;
     const finish = (err) => {
-      clearTimeout(timer);
+      clearTimeout(soft); clearTimeout(hard);
       w.removeEventListener('message', onMsg);
-      if (err) { reject(err); return; }
-      // MultiPV rank 1 is already the mover's best line, so rank order IS strength
-      // order. No eval sort, and therefore no perspective bug to get wrong.
+      release();
       const picks = [...byRank.keys()].sort((a, b) => a - b).map((r) => byRank.get(r)).slice(0, top);
-      picks.length ? resolve(picks) : reject(new Error('no lines came back'));
+      if (picks.length) resolve(picks);
+      else reject(err ?? new Error('no lines came back'));
     };
-    const timer = setTimeout(() => { try { w.postMessage('stop'); } catch {} finish(new Error('the search timed out')); }, 60000);
+    // Out of time: ask for the best line so far. If even that gets no answer the
+    // worker is wedged, so replace it rather than leave every later move waiting.
+    const soft = setTimeout(() => {
+      w.postMessage('stop');
+      hard = setTimeout(() => { dropEngine(w); finish(new Error('the search timed out')); }, 5000);
+    }, 60000);
     const onMsg = (ev) => {
       const line = String(ev.data);
       if (line.startsWith('bestmove')) { finish(null); return; }
       const f = parseInfo(line, mover, fen);
-      if (!f) return;
-      if (f.depth > deepest) { deepest = f.depth; byRank.clear(); }   // deeper answer supersedes
-      if (f.depth === deepest) byRank.set(f.rank, f);
+      if (f) byRank.set(f.rank, f);
     };
     w.addEventListener('message', onMsg);
-    w.postMessage('stop');                  // abandon whatever the last move started
     w.postMessage(`setoption name MultiPV value ${top}`);
     w.postMessage(`position fen ${fen}`);
     w.postMessage(`go depth ${depth}`);
@@ -1642,7 +1730,10 @@ async function askEngine() {
     picks = await candidates(chess.fen(), Number($('depth').value), mover);
   } catch (err) {
     if (token !== reqToken) return;
-    body.innerHTML = `<div class="rec-line">The engine stalled — ${err.message}. The game is safe; move again or reload.</div>`;
+    const note = document.createElement('div');
+    note.className = 'rec-line';
+    note.textContent = `The engine stalled — ${err.message}. The game is safe; move again or reload.`;
+    body.replaceChildren(note);
     return;
   }
   if (token !== reqToken) return;                 // a newer move superseded this answer
@@ -1652,7 +1743,8 @@ async function askEngine() {
   drawArrow(best.from, best.to);
 
   const alts = picks.slice(1).map((p, i) => {
-    const equal = Math.abs(p.eval - best.eval) < 0.05;
+    // Two forced mates share the same stand-in eval; only real scores can be "equal".
+    const equal = p.mate == null && best.mate == null && Math.abs(p.eval - best.eval) < 0.05;
     return `<button class="alt" data-from="${p.from}" data-to="${p.to}">
       <b>${p.san}</b><span>${scoreFor(p, mover)}</span>${equal ? '<span class="eq">equal</span>' : ''}</button>`;
   }).join('');
@@ -1665,27 +1757,37 @@ async function askEngine() {
   for (const btn of body.querySelectorAll('.alt')) {
     btn.addEventListener('mouseenter', () => drawArrow(btn.dataset.from, btn.dataset.to));
     btn.addEventListener('focus', () => drawArrow(btn.dataset.from, btn.dataset.to));
+    btn.addEventListener('click', () => drawArrow(btn.dataset.from, btn.dataset.to));   // touch has no hover
     btn.addEventListener('mouseleave', () => drawArrow(best.from, best.to));
     btn.addEventListener('blur', () => drawArrow(best.from, best.to));
   }
 }
 
 /* ---------------- controls ---------------- */
+/** Moves in the game the user would lose -- including one parked behind an unconfirmed read. */
+const movesAtStake = () => (shotPending ? shotPending.game.moves.length : chess.history().length);
+
 $('btn-undo').onclick = () => {
+  if (shotPending) return;               // nothing to take back in an unconfirmed read
+  const wasReplaying = replaying;
   replayGen++; setReplayUI(false);
   if (!chess.history().length) return;
   chess.undo();
-  lastMove = null;
+  lastMove = chess.history({ verbose: true }).at(-1) ?? null;
   selected = null; legalTargets = [];
   save(); render(); askEngine();
+  if (wasReplaying) $('replay-status').textContent = 'stopped';
 };
-$('btn-flip').onclick = () => { flipped = !flipped; save(); render(); askEngine(); };
+// The position is unchanged by a flip, so the answer is too: redraw it, don't re-search.
+$('btn-flip').onclick = () => {
+  const { from, to } = arrowNow;
+  flipped = !flipped; save(); render(); drawArrow(from, to);
+};
 $('btn-new').onclick = () => {
+  if (movesAtStake() && !confirm('Start a new game? The current one will be cleared.')) return;
   replayGen++; setReplayUI(false);
-  if (chess.history().length && !confirm('Start a new game? The current one will be cleared.')) return;
-  setupFen = null;
-  chess.reset();
-  lastMove = null; selected = null; legalTargets = [];
+  dropPreview();
+  loadGame(null, []);
   save(); render(); askEngine();
 };
 $('btn-replay').onclick = () => {
@@ -1693,15 +1795,17 @@ $('btn-replay').onclick = () => {
   const status = $('replay-status');
   status.className = 'replay-status';
   if (!text) { status.textContent = 'Paste a game first'; status.className = 'replay-status bad'; return; }
-  const { moves, rejected } = parseMoves(text);
+  const { moves, rejected, setup } = parseMoves(text);
   if (!moves.length) {
     status.textContent = rejected ? `Couldn't read "${rejected}"` : "Couldn't read that";
     status.className = 'replay-status bad';
     return;
   }
   if (rejected) { status.textContent = `stopped at "${rejected}"`; status.className = 'replay-status bad'; }
+  if (movesAtStake() && !confirm('Replay this game? The current one will be cleared.')) return;
+  dropPreview();
   $('scrub-fill').style.width = '0';
-  replay(moves);
+  replay(moves, setup);
 };
 $('btn-stop').onclick = () => { replayGen++; setReplayUI(false); save(); askEngine(); };
 
@@ -1713,8 +1817,13 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* ---------------- screenshot controls ---------------- */
-let shotPending = null;
-
+/*
+ * While a read is waiting to be confirmed, `shotPending` holds it together with the
+ * game it displaced:
+ *   { game: { setup, moves }, placement, shaky, theme, ok }
+ * The board is locked for that whole time. A move made on an unconfirmed read was
+ * saved against the OLD game's origin, and the next reload could not rebuild it.
+ */
 function shotStatus(text, bad = false) {
   const el = $('shot-status');
   el.textContent = text;
@@ -1722,6 +1831,16 @@ function shotStatus(text, bad = false) {
 }
 
 function showShotButtons(on) { $('shot-use').hidden = !on; $('shot-cancel').hidden = !on; }
+
+/** Forget an unconfirmed read without putting the old game back. */
+function dropPreview() {
+  if (!shotPending) return;
+  shotPending = null;
+  showShotButtons(false);
+  shotStatus('');
+  $('shot-warn').hidden = true;
+  syncLock();
+}
 
 /** Placement plus the fields an image cannot carry. */
 function shotFen(placement, turn) {
@@ -1734,13 +1853,43 @@ function previewShot(rawPlacement, turn, view) {
   const fen = shotFen(placement, turn);
   const check = validateFen(fen);
   if (!check.ok) throw new Error(check.error || 'that position is not legal');
+  // validateFen checks the notation, not the chess. If the side that is NOT to move
+  // stands in check, its king can simply be taken -- no game reaches that, and an
+  // engine handed it answers with nonsense. It nearly always means the wrong side
+  // to move is selected.
+  const mover = turn === 'w' ? 'White' : 'Black', waiter = turn === 'w' ? 'Black' : 'White';
+  if (new Chess(shotFen(placement, turn === 'w' ? 'b' : 'w')).inCheck()) {
+    throw new Error(`${waiter} is in check, so it cannot be ${mover} to move — switch the side to move`);
+  }
   chess.load(fen);
   lastMove = null; selected = null; legalTargets = [];
+  reqToken++;                              // a search still running must not answer over the preview
+  drawArrow(null, null);
   render();
   $('rec-body').innerHTML = '<span class="thinking">check the board, then confirm</span>';
   // A finished position is almost always a misread, and it also locks the board --
   // you cannot move in a game that is over -- so say so rather than let it puzzle you.
   return chess.isGameOver();
+}
+
+/** Show the pending read under the current turn/orientation choices. */
+function refreshPreview() {
+  const p = shotPending;
+  if (!p) return;
+  const notes = [];
+  try {
+    const finished = previewShot(p.placement, $('shot-turn').value, $('shot-view').value);
+    p.ok = true;
+    shotStatus(`read it (${p.theme} pieces) — confirm below`);
+    if (finished) notes.push('This reads as a finished game, which usually means a misread. Press Cancel to put your game back.');
+  } catch (err) {
+    p.ok = false;
+    shotStatus(err.message, true);
+  }
+  if (p.shaky.length) notes.push(`Unsure about ${p.shaky.join(', ')} (as drawn) — check those squares before using this.`);
+  $('shot-use').disabled = !p.ok;
+  $('shot-warn').hidden = !notes.length;
+  $('shot-warn').textContent = notes.join(' ');
 }
 
 async function importImage(file) {
@@ -1761,16 +1910,12 @@ async function importImage(file) {
       throw new Error(`read ${kings.w} white and ${kings.b} black kings — that's a misread`);
     }
     replayGen++; setReplayUI(false);
-    if (!shotPending) shotPending = { pgn: chess.pgn(), setup: setupFen };   // keep the first snapshot
-    shotPending.placement = placement;
-    const finished = previewShot(placement, $('shot-turn').value, $('shot-view').value);
+    // A second image while one is pending replaces the read, not the game it displaced.
+    const game = shotPending?.game ?? { setup: setupFen, moves: chess.history() };
+    shotPending = { game, placement, shaky, theme, ok: false };
     showShotButtons(true);
-    shotStatus(`read it (${theme} pieces) — confirm below`);
-    const notes = [];
-    if (finished) notes.push('This reads as a finished game, which usually means a misread. Press Cancel to put your game back.');
-    if (shaky.length) notes.push(`Unsure about ${shaky.join(', ')} (as drawn) — check those squares before using this.`);
-    $('shot-warn').hidden = !notes.length;
-    $('shot-warn').textContent = notes.join(' ');
+    syncLock();
+    refreshPreview();
   } catch (err) {
     shotStatus(err.message, true);
   } finally {
@@ -1779,39 +1924,26 @@ async function importImage(file) {
 }
 
 $('shot-file').onchange = (e) => { const f = e.target.files?.[0]; if (f) importImage(f); e.target.value = ''; };
-const rePreview = () => {
-  if (!shotPending?.placement) return;
-  try {
-    previewShot(shotPending.placement, $('shot-turn').value, $('shot-view').value);
-    shotStatus('read it — confirm below');
-  } catch (err) { shotStatus(err.message, true); }
-};
-$('shot-turn').onchange = rePreview;
-$('shot-view').onchange = rePreview;
+$('shot-turn').onchange = refreshPreview;
+$('shot-view').onchange = refreshPreview;
 
 $('shot-use').onclick = () => {
-  if (!shotPending) return;
+  if (!shotPending?.ok) return;
   setupFen = chess.fen();            // this board is now the game's origin
   shotPending = null;
   showShotButtons(false);
+  syncLock();
+  $('shot-warn').hidden = true;
   shotStatus('position loaded');
   save(); render(); askEngine();
 };
 
 $('shot-cancel').onclick = () => {
   if (!shotPending) return;
-  const { pgn, setup } = shotPending;
-  chess.reset();
-  setupFen = setup;
-  try {
-    if (setup) chess.load(setup);
-    if (pgn.trim()) chess.loadPgn(pgn);
-  } catch { /* nothing sane to go back to; the reset stands */ }
-  shotPending = null;
-  lastMove = null; selected = null; legalTargets = [];
-  showShotButtons(false);
+  const { game } = shotPending;
+  dropPreview();
+  loadGame(game.setup, game.moves);
   shotStatus('cancelled');
-  $('shot-warn').hidden = true;
   render(); askEngine();
 };
 
