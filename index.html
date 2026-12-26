@@ -1424,6 +1424,11 @@ function readCell(px, w, gx, gy, step, bg, hi, lo, bgRGB, plain, digit, letter) 
   }
   const inkMask = (base, baseRGB) => {
     const m = new Uint8Array(size * size);
+    // A tinted square (last move, selected piece) can be brighter or darker than
+    // both plain square colours. Measured against the plain colours alone, every
+    // pixel of it is ink and the square reads as one solid block, so the band of
+    // "board" brightness is widened to take in this square's own shade.
+    const top = Math.max(hi, base), bot = Math.min(lo, base);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
         const p = ((gy + inset + y) * w + gx + inset + x) * 4;
@@ -1438,7 +1443,7 @@ function readCell(px, w, gx, gy, step, bg, hi, lo, bgRGB, plain, digit, letter) 
         // fragment that scored like a rook. Colour distance from this square's own
         // shade catches what brightness cannot.
         const cd = Math.max(Math.abs(px[p] - baseRGB[0]), Math.abs(px[p + 1] - baseRGB[1]), Math.abs(px[p + 2] - baseRGB[2]));
-        if (v > hi + 8 || v < lo - 8 || Math.abs(v - base) > 45 || cd > 40) m[i] = 1;
+        if (v > top + 8 || v < bot - 8 || Math.abs(v - base) > 45 || cd > 40) m[i] = 1;
       }
     }
     return m;
@@ -1490,6 +1495,16 @@ function readCell(px, w, gx, gy, step, bg, hi, lo, bgRGB, plain, digit, letter) 
     if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
   if (area / (size * size) < 0.06) return { empty: true };   // a lone coordinate label
+  // chess.com marks the squares a selected piece can move to with a round dot in
+  // the middle of each. It is big enough to pass for a piece and read as a knight.
+  // Nothing in a piece set is a small centred disc: the smallest pawn is taller
+  // than this and no piece is as round.
+  {
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1, mid = (size - 1) / 2;
+    const round = Math.abs(bw - bh) <= size * 0.06 && area / (bw * bh) > 0.68 && area / (bw * bh) < 0.9;
+    const centred = Math.abs((x0 + x1) / 2 - mid) < size * 0.1 && Math.abs((y0 + y1) / 2 - mid) < size * 0.1;
+    if (round && centred && Math.max(bw, bh) <= size * 0.45) return { empty: true };
+  }
 
   const shape = normalizeMask(sil, size, size);
   shape.feat = maskFeatures(shape.mask);
