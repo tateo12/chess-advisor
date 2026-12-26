@@ -225,8 +225,10 @@ footer a { color: var(--brass-dim); }
   font-family: var(--mono); font-size: 11px; color: var(--brass-dim); letter-spacing: .08em; cursor: pointer; }
 .drop { display: block; position: relative; }
 .drop:hover, .drop.over, .drop:focus-within { border-color: var(--brass); color: var(--brass); }
-/* Hidden from sight but not from the keyboard: display:none would make the picker unreachable by Tab. */
-.drop input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; clip: rect(0 0 0 0); }
+/* The real file input, invisible, stretched over the whole zone. A click lands on
+   the input itself instead of relying on the label to forward it: a 1px clipped
+   input kept Tab working but the picker stopped opening in some browsers. */
+.drop input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 0; }
 .shot-row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
 .shot-status { font-family: var(--mono); font-size: 11px; color: var(--brass-dim); margin-left: auto; }
 .shot-status.bad { color: var(--rust); }
