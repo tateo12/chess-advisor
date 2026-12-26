@@ -89,9 +89,20 @@ body {
 .sq.playable { cursor: pointer; }
 .sq:focus-visible { outline: 3px solid var(--brass); outline-offset: -3px; z-index: 4; }
 
-.pc { pointer-events: none; position: relative; z-index: 2; will-change: transform; }
-.pc.w { color: #FBF7EC; text-shadow: 0 0 1px #2A2A2A, 0 1px 0 #6B6155, 0 -1px 0 #2A2A2A, 1px 0 0 #2A2A2A, -1px 0 0 #2A2A2A; }
-.pc.b { color: #171717; text-shadow: 0 1px 0 rgba(255,255,255,.22); }
+/* Pieces are drawn, not typed. The Unicode chess glyphs depend on the device's
+   fonts: iOS swaps the pawn for a large emoji that is black for both sides, and
+   draws the rest thin and small. */
+.pc { pointer-events: none; position: relative; z-index: 2; will-change: transform;
+  width: 88%; height: 88%; display: block; overflow: visible;
+  filter: drop-shadow(0 1.5px 1px rgba(0,0,0,.28)); }
+.pc .edge { stroke-width: 7; stroke-linejoin: round; stroke-linecap: round; }
+.pc .mark { fill: none; stroke-width: 3; stroke-linecap: round; }
+.pc.w .edge { fill: #2B2620; stroke: #2B2620; }
+.pc.w .body { fill: #FBF7EC; }
+.pc.w .mark { stroke: #2B2620; }
+.pc.b .edge { fill: #0E0D0C; stroke: #0E0D0C; }
+.pc.b .body { fill: #2F2C29; }
+.pc.b .mark { stroke: #B9B0A1; }
 
 
 .sq.sel::after {
@@ -213,7 +224,7 @@ button.btn.danger:hover { background: var(--rust); border-color: var(--rust); co
 .promo { background: var(--felt); border: 1px solid var(--brass-dim); padding: 22px; border-radius: 3px; text-align: center; }
 .promo p { margin: 0 0 15px; font-family: var(--mono); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: var(--brass); }
 .promo-row { display: flex; gap: 9px; }
-.promo-row button { font-size: 40px; line-height: 1; background: var(--sq-light); border: 1px solid transparent; border-radius: 2px; padding: 8px 12px; cursor: pointer; color: #171717; }
+.promo-row button { width: 64px; height: 64px; display: grid; place-items: center; background: var(--sq-light); border: 1px solid transparent; border-radius: 2px; padding: 8px 12px; cursor: pointer; color: #171717; }
 .promo-row button:hover, .promo-row button:focus-visible { border-color: var(--brass); outline: none; }
 
 footer { margin-top: 42px; padding-top: 18px; border-top: 1px solid var(--felt-edge); font-family: var(--mono); font-size: 11px; color: #6E8378; line-height: 1.8; }
@@ -362,7 +373,37 @@ footer a { color: var(--brass-dim); }
 <script type="module">
 import { Chess, validateFen } from './vendor/chess.js';
 
-const GLYPH = { p:'♟', n:'♞', b:'♝', r:'♜', q:'♛', k:'♚' };
+/*
+ * The piece set, on a 100x100 square. Each piece is a few overlapping shapes. They
+ * are painted twice -- once thick in the outline colour, once on top in the body
+ * colour -- so the overlaps merge into one silhouette with one outline. `mark` is
+ * the linework drawn over the body.
+ */
+const FOOT = '<rect x="22" y="80" width="56" height="10" rx="3"/><rect x="28" y="71" width="44" height="10" rx="3"/>';
+const SKIRT = '<rect x="32" y="59" width="36" height="6" rx="3"/><path d="M37 63H63L68 73H32Z"/>';
+const PIECE = {
+  p: { body: '<circle cx="50" cy="33" r="13"/><rect x="37" y="45" width="26" height="6" rx="3"/><path d="M43 50H57Q59 64 68 73H32Q41 64 43 50Z"/>' + FOOT },
+  r: { body: '<rect x="25" y="15" width="12" height="16" rx="1.5"/><rect x="44" y="15" width="12" height="16" rx="1.5"/><rect x="63" y="15" width="12" height="16" rx="1.5"/><rect x="25" y="25" width="50" height="12" rx="1.5"/><path d="M32 36H68L65 73H35Z"/>' + FOOT,
+       mark: '<path d="M33 41H67"/>' },
+  n: { body: '<path d="M33 73C33 60 45 55 45 44C40 47 34 51 28 51C22 51 19 45 22 41L37 24C39 18 44 14 50 14L53 6L59 16C71 21 77 35 75 51C74 61 69 66 69 73Z"/>' + FOOT,
+       mark: '<circle cx="43" cy="28" r="1.6"/><path d="M26 44L29 42"/><path d="M61 24C67 32 68 44 64 56"/>' },
+  b: { body: '<circle cx="50" cy="11" r="5"/><path d="M50 14C63 26 67 39 62 49C59 55 41 55 38 49C33 39 37 26 50 14Z"/><rect x="35" y="52" width="30" height="6" rx="3"/><path d="M43 57H57Q59 66 68 73H32Q41 66 43 57Z"/>' + FOOT,
+       mark: '<path d="M55 25L47 38"/>' },
+  q: { body: '<path d="M21 31L33 48L36 24L45 46L50 19L55 46L64 24L67 48L79 31L67 61H33Z"/><circle cx="21" cy="29" r="5"/><circle cx="36" cy="22" r="5"/><circle cx="50" cy="17" r="5"/><circle cx="64" cy="22" r="5"/><circle cx="79" cy="29" r="5"/>' + SKIRT + FOOT,
+       mark: '<path d="M35 54H65"/>' },
+  k: { body: '<rect x="46.5" y="6" width="7" height="22" rx="1.5"/><rect x="39" y="12" width="22" height="7" rx="1.5"/><path d="M50 27C68 22 80 33 75 45C73 52 67 56 65 61H35C33 56 27 52 25 45C20 33 32 22 50 27Z"/>' + SKIRT + FOOT,
+       mark: '<path d="M50 30V58"/><path d="M35 54H65"/>' },
+};
+/** One piece as an <svg> element. `cls` carries the colour: "pc w" or "pc b". */
+function pieceEl(type, colour) {
+  const { body, mark = '' } = PIECE[type];
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 100 100');
+  svg.setAttribute('class', `pc ${colour}`);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = `<g class="edge">${body}</g><g class="body">${body}</g><g class="mark">${mark}</g>`;
+  return svg;
+}
 const NAME = { p:'pawn', n:'knight', b:'bishop', r:'rook', q:'queen', k:'king' };
 const FILES = ['a','b','c','d','e','f','g','h'];
 const STORE = 'scoresheet.game.v1';
@@ -470,10 +511,7 @@ function render() {
     else cell.tabIndex = -1;
 
     if (piece) {
-      const span = document.createElement('span');
-      span.className = `pc ${piece.color}`;
-      span.textContent = GLYPH[piece.type];
-      cell.appendChild(span);
+      cell.appendChild(pieceEl(piece.type, piece.color));
     }
     // Coordinates only on the outer edge, like a printed board.
     const edgeRank = flipped ? (file === 'h') : (file === 'a');
@@ -540,9 +578,7 @@ function askPromotion(from, to) {
   for (const p of ['q','r','b','n']) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = GLYPH[p];
-    b.style.color = colour === 'w' ? '#FBF7EC' : '#171717';
-    b.style.textShadow = colour === 'w' ? '0 0 1px #2A2A2A, 0 1px 0 #6B6155' : 'none';
+    b.appendChild(pieceEl(p, colour));
     b.setAttribute('aria-label', { q:'Queen', r:'Rook', b:'Bishop', n:'Knight' }[p]);
     b.onclick = () => { modal.hidden = true; commit(from, to, p); };
     row.appendChild(b);
