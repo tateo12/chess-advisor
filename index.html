@@ -1288,34 +1288,174 @@ function erodeCore(sil, size) {
   return { mask: cur, count };
 }
 
-function readCell(px, w, gx, gy, step, bg, hi, lo, bgRGB) {
+/**
+ * Clear a highlight frame. Some chess.com board themes mark the last move with a
+ * coloured border around the two squares instead of tinting them. That border is
+ * ink on every side, so the background flood cannot get in, the "silhouette"
+ * becomes the whole square, and an empty highlighted square reads as a queen.
+ *
+ * A frame is a straight line of ink running the full length of a side, right at
+ * the edge. No piece does that: the widest base stops short of the corners, and
+ * nothing is that tall at the very side of its square. One horizontal and one
+ * vertical side are required -- not all four, because the grid rarely lands
+ * exactly on the border and the far sides often fall into the neighbouring
+ * cells. Returns true when a frame was found and cleared.
+ */
+function stripFrame(mask, size) {
+  const depth = Math.max(2, Math.round(size * 0.07));
+  let cut = -1;
+  const found = [
+    (t, d) => t * size + d, (t, d) => (size - 1 - t) * size + d,       // top, bottom
+    (t, d) => d * size + t, (t, d) => d * size + size - 1 - t,         // left, right
+  ].map((line) => {
+    let deepest = -1;
+    for (let t = 0; t < depth; t++) {
+      let ink = 0;
+      for (let d = 0; d < size; d++) ink += mask[line(t, d)];
+      if (ink >= size * 0.93) deepest = t;
+    }
+    cut = Math.max(cut, deepest);
+    return deepest >= 0;
+  });
+  if (!((found[0] || found[1]) && (found[2] || found[3]))) return false;
+  // Past the solid lines comes an antialiased fringe: keep clearing rings while
+  // they still carry a visible share of ink.
+  for (let t = cut + 1; t < depth + 3; t++) {
+    const far = size - 1 - t;
+    let ink = 0, n = 0;
+    for (let d = t; d <= far; d++) {
+      ink += mask[t * size + d] + mask[far * size + d] + mask[d * size + t] + mask[d * size + far];
+      n += 4;
+    }
+    if (ink / n < 0.12) break;
+    cut = t;
+  }
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    if (x <= cut || y <= cut || x >= size - 1 - cut || y >= size - 1 - cut) mask[y * size + x] = 0;
+  }
+  return true;
+}
+
+/**
+ * Remove a coordinate label that has fused with the piece beside it.
+ *
+ * largestBlob drops a label that stands alone, but in a compressed or small
+ * screenshot the letter touches the piece's base, the two become one blob, and
+ * the extra width is what turned a c1 bishop into a knight and an a1 rook into a
+ * knight. chess.com draws the rank digit in the top-left corner of a square and
+ * the file letter in the bottom-right, and piece artwork is centred and left-right
+ * symmetric that far out (bases, crowns, battlements). So ink in those two
+ * corners with nothing at its mirror image is not piece. The corners are kept
+ * tight and only small, label-sized clumps go, because a knight is lopsided and
+ * a looser test took bites out of every knight on the board. The caller says
+ * which corners can hold a label at all: digits run down the left column and
+ * letters along the bottom row, so most squares are never touched.
+ *
+ * Two mirror lines are tried and ink with a twin under either one is kept. The
+ * square's own centre is right whenever the grid is, and it is the only line that
+ * suits a knight, whose body leans but whose base is centred. The middle of the
+ * piece's body, measured across the rows no label reaches, is right when the
+ * grid sits off: in a small screenshot it can be a tenth of a square out, and
+ * mirroring about the square's centre then shaved one side of a queen.
+ */
+function dropCornerLabels(mask, size, digit, letter) {
+  if (!digit && !letter) return;
+  const tol = Math.max(1, Math.round(size * 0.05));
+  const xa = size * 0.2, xb = size * 0.8, ya = size * 0.26, yb = size * 0.72;
+  let bx0 = size, bx1 = -1;
+  for (let y = Math.ceil(size * 0.32); y <= size * 0.66; y++) for (let x = 0; x < size; x++) if (mask[y * size + x]) {
+    if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
+  }
+  const axes = [size - 1];                                 // each is twice a mirror line's x
+  if (bx1 >= 0 && bx0 + bx1 !== size - 1) axes.push(bx0 + bx1);
+  const odd = new Uint8Array(size * size);
+  let any = false;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (!((digit && x < xa && y < ya) || (letter && x > xb && y > yb))) continue;   // top-left, bottom-right
+      if (!mask[y * size + x]) continue;
+      let twin = false;
+      for (const axis2 of axes) {
+        for (let d = -tol; d <= tol && !twin; d++) {
+          const qx = axis2 - x + d;
+          if (qx >= 0 && qx < size && mask[y * size + qx]) twin = true;
+        }
+      }
+      if (!twin) { odd[y * size + x] = 1; any = true; }
+    }
+  }
+  if (!any) return;
+  const seen = new Uint8Array(size * size);
+  const stack = [];
+  for (let s = 0; s < odd.length; s++) {
+    if (!odd[s] || seen[s]) continue;
+    const blob = [];
+    let x0 = size, y0 = size, x1 = -1, y1 = -1;
+    stack.push(s); seen[s] = 1;
+    while (stack.length) {
+      const i = stack.pop(); blob.push(i);
+      const x = i % size, y = (i / size) | 0;
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+        const j = ny * size + nx;
+        if (odd[j] && !seen[j]) { seen[j] = 1; stack.push(j); }
+      }
+    }
+    const labelSized = blob.length <= size * size * 0.045
+      && x1 - x0 + 1 <= size * 0.2 && y1 - y0 + 1 <= size * 0.28;
+    if (labelSized) for (const i of blob) mask[i] = 0;
+  }
+}
+
+function readCell(px, w, gx, gy, step, bg, hi, lo, bgRGB, plain, digit, letter) {
   // Only 3% inset: a chess.com king stands 0.83 of a square tall, so a bigger one
   // sliced the crown off the silhouette it was about to be judged on.
   const inset = Math.round(step * 0.03);
   const size = step - inset * 2;
   if (size < 8) return null;
   const L = new Float64Array(size * size);
-  const mask = new Uint8Array(size * size);
-  let ink = 0;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const p = ((gy + inset + y) * w + gx + inset + x) * 4;
-      const v = luma(px, p);
-      const i = y * size + x;
-      L[i] = v;
-      // Ink contrasts with BOTH square colours; comparing only against the square
-      // underneath loses a pale piece on a pale square. On low-contrast boards the
-      // piece's own dark outline is often all that registers -- which is enough,
-      // because the flood fill below turns that outline back into a solid shape.
-      // Luma alone is still not enough: a cream piece on a pale blue square is
-      // nearly iso-luminant end to end, and reading only its shadow produced a
-      // fragment that scored like a rook. Colour distance from this square's own
-      // shade catches what brightness cannot.
-      const cd = Math.max(Math.abs(px[p] - bgRGB[0]), Math.abs(px[p + 1] - bgRGB[1]), Math.abs(px[p + 2] - bgRGB[2]));
-      if (v > hi + 8 || v < lo - 8 || Math.abs(v - bg) > 45 || cd > 40) { mask[i] = 1; ink++; }
-    }
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    L[y * size + x] = luma(px, ((gy + inset + y) * w + gx + inset + x) * 4);
   }
-  if (!ink) return { empty: true };
+  const inkMask = (base, baseRGB) => {
+    const m = new Uint8Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const p = ((gy + inset + y) * w + gx + inset + x) * 4;
+        const i = y * size + x;
+        const v = L[i];
+        // Ink contrasts with BOTH square colours; comparing only against the square
+        // underneath loses a pale piece on a pale square. On low-contrast boards the
+        // piece's own dark outline is often all that registers -- which is enough,
+        // because the flood fill below turns that outline back into a solid shape.
+        // Luma alone is still not enough: a cream piece on a pale blue square is
+        // nearly iso-luminant end to end, and reading only its shadow produced a
+        // fragment that scored like a rook. Colour distance from this square's own
+        // shade catches what brightness cannot.
+        const cd = Math.max(Math.abs(px[p] - baseRGB[0]), Math.abs(px[p + 1] - baseRGB[1]), Math.abs(px[p + 2] - baseRGB[2]));
+        if (v > hi + 8 || v < lo - 8 || Math.abs(v - base) > 45 || cd > 40) m[i] = 1;
+      }
+    }
+    return m;
+  };
+  const count = (m) => { let n = 0; for (let i = 0; i < m.length; i++) n += m[i]; return n; };
+
+  let mask = inkMask(bg, bgRGB);
+  if (!count(mask)) return { empty: true };
+  // A framed square is plain board inside the frame, but the frame sits in the
+  // ring this square's own colour was sampled from and can drag that sample
+  // toward itself. Read it again against the board's colour for this parity and
+  // keep whichever reading leaves less ink.
+  if (stripFrame(mask, size) && plain) {
+    const again = inkMask(plain.luma, plain.rgb);
+    stripFrame(again, size);
+    if (count(again) < count(mask)) mask = again;
+  }
+  if (!count(mask)) return { empty: true };
+  dropCornerLabels(mask, size, digit, letter);
 
   // Drop coordinate labels and stray marks, then close the shape. On a low-contrast
   // board only the piece's own outline may have registered as ink; flood-filling it
@@ -1410,13 +1550,19 @@ function readBoardImage(img) {
     parity[(r + c) % 2].push(ringLuma(px, w, originX(c), originY(r), cs));
   const bg = [median(parity[0]), median(parity[1])];
   const hi = Math.max(bg[0], bg[1]), lo = Math.min(bg[0], bg[1]);
+  // The plain colour of each kind of square, for squares whose own sample is spoiled.
+  const parityRGB = [[[], [], []], [[], [], []]];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    ringRGB(px, w, originX(c), originY(r), cs).forEach((v, k) => parityRGB[(r + c) % 2][k].push(v));
+  }
+  const plain = [0, 1].map((k) => ({ luma: bg[k], rgb: parityRGB[k].map(median) }));
 
   const cells = [];
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {
       const cellBg = ringLuma(px, w, originX(c), originY(r), cs);
       const cellRGB = ringRGB(px, w, originX(c), originY(r), cs);
-      const cell = readCell(px, w, originX(c), originY(r), cs, cellBg, hi, lo, cellRGB);
+      const cell = readCell(px, w, originX(c), originY(r), cs, cellBg, hi, lo, cellRGB, plain[(r + c) % 2], c === 0, r === 7);
       if (cell && !cell.empty) { cell.r = r; cell.c = c; }
       cells.push(cell && !cell.empty ? cell : null);
     }
